@@ -17,7 +17,7 @@ namespace {
 constexpr int32_t default_window_width = 1280;
 constexpr int32_t default_window_height = 720;
 
-constexpr char default_window_title[] = "Vulkan Lab #1 - Regular Octahedra";
+constexpr char default_window_title[] = "Vulkan Lab #2 - Camera and Lighting";
 
 GLFWwindow* glfw_window;
 
@@ -79,7 +79,7 @@ int main() {
 		ImGui_ImplGlfw_NewFrame();
 
 		ImGui::NewFrame();
-		// prepare() waits for the previous frame before update() writes mapped UBO memory.
+		// Wait for the previous frame before writing mapped buffers or replacing their descriptors.
 		graphics::internal::FrameData fd = graphics::internal::prepare();
 		application::update(time);
 		ImGui::Render();
@@ -100,5 +100,5 @@ err_imgui_init:
 err_null_window:
 	glfwTerminate();
 
-	return 0;
+	return status;
 }

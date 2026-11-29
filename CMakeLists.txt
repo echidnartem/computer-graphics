@@ -5,6 +5,12 @@ project(vulkan-starter-app LANGUAGES C CXX)
 
 add_executable(${PROJECT_NAME} source/main.cpp source/graphics_internal.cpp source/application.cpp)
 
+# These headers must trigger a rebuild even when Ninja cannot parse localized /showIncludes output.
+set_property(SOURCE source/application.cpp APPEND PROPERTY OBJECT_DEPENDS
+	"${CMAKE_CURRENT_SOURCE_DIR}/source/lab2_controls.hpp"
+	"${CMAKE_CURRENT_SOURCE_DIR}/source/lab2_markers.hpp"
+)
+
 if(LINUX)
 	target_compile_options(${PROJECT_NAME} PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 elseif(APPLE)
@@ -105,6 +111,10 @@ if(GLSLC_EXECUTABLE)
 
 	compile_shader(lab.vert)
 	compile_shader(lab.frag)
+	compile_shader(lighting.vert)
+	compile_shader(lighting.frag)
+	compile_shader(markers.vert)
+	compile_shader(markers.frag)
 
 	add_custom_target(shaders DEPENDS ${_SHADER_BINARIES})
 	add_dependencies(${PROJECT_NAME} shaders)
