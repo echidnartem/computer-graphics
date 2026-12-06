@@ -3,12 +3,22 @@ include(FetchContent)
 
 project(vulkan-starter-app LANGUAGES C CXX)
 
-add_executable(${PROJECT_NAME} source/main.cpp source/graphics_internal.cpp source/application.cpp)
+add_executable(${PROJECT_NAME}
+	source/main.cpp
+	source/graphics_internal.cpp
+	source/application.cpp
+	source/lab3_textures.cpp
+)
 
 # These headers must trigger a rebuild even when Ninja cannot parse localized /showIncludes output.
 set_property(SOURCE source/application.cpp APPEND PROPERTY OBJECT_DEPENDS
 	"${CMAKE_CURRENT_SOURCE_DIR}/source/lab2_controls.hpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/source/lab2_markers.hpp"
+	"${CMAKE_CURRENT_SOURCE_DIR}/source/lab3_textures.hpp"
+)
+set_property(SOURCE source/lab3_textures.cpp APPEND PROPERTY OBJECT_DEPENDS
+	"${CMAKE_CURRENT_SOURCE_DIR}/source/lab3_textures.hpp"
+	"${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb/stb_image.h"
 )
 
 if(LINUX)
@@ -76,6 +86,7 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
 )
 
 target_include_directories(${PROJECT_NAME} PRIVATE ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
+target_include_directories(${PROJECT_NAME} SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb")
 target_sources(${PROJECT_NAME} PRIVATE
 	${imgui_SOURCE_DIR}/backends/imgui_impl_glfw.cpp
 	${imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp
