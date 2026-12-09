@@ -10,7 +10,6 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
-#include <string>
 #include <vector>
 
 #include <imgui.h>
@@ -18,6 +17,8 @@
 #include "lab2_controls.hpp"
 #include "lab2_markers.hpp"
 #include "lab3_textures.hpp"
+#include "lab4_controls.hpp"
+#include "lab4_shadows.hpp"
 
 namespace application {
 namespace {
@@ -46,6 +47,9 @@ struct alignas(16) SceneUniforms {
 	Vec4 ambient;
 	Vec4 directional_direction;
 	Vec4 directional_color;
+	Mat4 sun_view_projection;
+	Mat4 spot_view_projection;
+	std::array<int32_t, 4> shadow_options;
 };
 
 struct alignas(16) ModelUniforms {
@@ -125,6 +129,17 @@ constexpr std::array<uint16_t, octahedron_index_count> octahedron_faces = {{
 }};
 constexpr size_t floor_first_vertex = 2 + 2 * (octahedron_positions.size() - 2);
 
+struct MeshDraw {
+	uint32_t index_count;
+	uint32_t first_index;
+	int32_t vertex_offset;
+};
+
+constexpr MeshDraw meshDraw(uint32_t object_index) {
+	if (object_index < octahedron_count) return {octahedron_index_count, 0, 0};
+	return {floor_index_count, octahedron_index_count, static_cast<int32_t>(floor_first_vertex)};
+}
+
 Buffer vertex_buffer;
 Buffer index_buffer;
 Buffer scene_buffer;
@@ -147,6 +162,11 @@ VkPipeline marker_pipeline = VK_NULL_HANDLE;
 VkPipeline cone_pipeline = VK_NULL_HANDLE;
 
 lab2::SceneControls scene;
+lab4::ShadowSettings shadow_settings;
+lab4::ShadowMaps shadow_maps;
+std::array<Mat4, object_count> model_matrices;
+std::array<Mat4, lab4::shadow_map_count> light_matrices;
+std::array<bool, lab4::shadow_map_count> shadow_active;
 VkDeviceSize storage_buffer_limit = 0;
 size_t max_points = 0;
 size_t max_spots = 0;
@@ -236,15 +256,6 @@ Mat4 objectRotation(const Transform& transform, float animation_rotation) {
 	return multiply(rotationZ(rz), multiply(rotationY(ry), rotationX(rx)));
 }
 
-std::vector<char> readBinaryFile(const std::string& path) {
-	std::ifstream file(path, std::ios::ate | std::ios::binary);
-	if (!file) return {};
-	const std::streamsize size = file.tellg();
-	std::vector<char> data(static_cast<size_t>(size));
-	file.seekg(0); file.read(data.data(), size);
-	return data;
-}
-
 bool createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, Buffer& output) {
 	auto& context = graphics::internal::context;
 	const VkBufferCreateInfo buffer_info = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -299,7 +310,8 @@ bool createMeshBuffers() {
 	}
 	for (size_t i = 0; i < octahedron_faces.size(); ++i) {
 		const uint16_t position = octahedron_faces[i];
-		const bool lower_half = position >= 2 && i >= octahedron_index_count / 2;
+		const bool lower_half = i >= octahedron_index_count / 2;
+		// Below the equator, winding reverses the two corners on each shared edge.
 		const bool right_uv = (i % 3 == 2) != lower_half;
 		indices[i] = position < 2 ? position : static_cast<uint16_t>(2 * position - 2 + right_uv);
 	}
@@ -358,17 +370,20 @@ void writeDescriptor(VkDescriptorSet set, uint32_t binding, VkDescriptorType typ
 	vkUpdateDescriptorSets(graphics::internal::context.device, 1, &write, 0, nullptr);
 }
 
-void writeTexture(VkDescriptorSet set, uint32_t binding, const lab3::Texture& texture) {
-	const VkDescriptorImageInfo info = {
-		.sampler = material_sampler,
-		.imageView = texture.view != VK_NULL_HANDLE ? texture.view : black_texture.view,
-		.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-	};
+void writeImageDescriptor(VkDescriptorSet set, uint32_t binding, const VkDescriptorImageInfo& info) {
 	const VkWriteDescriptorSet write = {
 		.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = binding,
 		.descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &info,
 	};
 	vkUpdateDescriptorSets(graphics::internal::context.device, 1, &write, 0, nullptr);
+}
+
+void writeTexture(VkDescriptorSet set, uint32_t binding, const lab3::Texture& texture) {
+	writeImageDescriptor(set, binding, {
+		.sampler = material_sampler,
+		.imageView = texture.view != VK_NULL_HANDLE ? texture.view : black_texture.view,
+		.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+	});
 }
 
 bool createDescriptors() {
@@ -377,6 +392,8 @@ bool createDescriptors() {
 		{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
 		{1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
 		{2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+		{3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+		{4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
 	};
 	const VkDescriptorSetLayoutBinding material_bindings[] = {
 		{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
@@ -384,14 +401,14 @@ bool createDescriptors() {
 		{2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
 		{3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
 	};
-	if (!createSetLayout(scene_bindings, 3, scene_layout) ||
-		!createSetLayout(material_bindings, 4, material_layout)) return false;
+	if (!createSetLayout(scene_bindings, static_cast<uint32_t>(std::size(scene_bindings)), scene_layout) ||
+		!createSetLayout(material_bindings, static_cast<uint32_t>(std::size(material_bindings)), material_layout)) return false;
 
 	const VkDescriptorPoolSize pool_sizes[] = {
 		{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
 		{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2},
 		{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, material_count},
-		{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, material_count * 3},
+		{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, material_count * 3 + lab4::shadow_map_count},
 	};
 	const VkDescriptorPoolCreateInfo pool_info = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
 		.maxSets = material_count + 1, .poolSizeCount = static_cast<uint32_t>(std::size(pool_sizes)),
@@ -415,6 +432,8 @@ bool createDescriptors() {
 	writeDescriptor(scene_set, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, scene_buffer);
 	writeDescriptor(scene_set, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, point_buffer);
 	writeDescriptor(scene_set, 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, spot_buffer);
+	writeImageDescriptor(scene_set, 3, shadow_maps.descriptor(lab4::sun_shadow_index));
+	writeImageDescriptor(scene_set, 4, shadow_maps.descriptor(lab4::spot_shadow_index));
 	for (uint32_t i = 0; i < material_count; ++i) {
 		auto& material = materials[i];
 		material.descriptor_set = sets[i + 1];
@@ -427,22 +446,43 @@ bool createDescriptors() {
 	return true;
 }
 
-VkShaderModule createShaderModule(const std::vector<char>& code) {
-	if (code.empty() || code.size() % sizeof(uint32_t) != 0) return VK_NULL_HANDLE;
-	const VkShaderModuleCreateInfo info = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-		.codeSize = code.size(), .pCode = reinterpret_cast<const uint32_t*>(code.data())};
-	VkShaderModule module = VK_NULL_HANDLE;
-	if (vkCreateShaderModule(graphics::internal::context.device, &info, nullptr, &module) != VK_SUCCESS)
+VkShaderModule createShaderModule(const char* path) {
+	std::ifstream file(path, std::ios::ate | std::ios::binary);
+	const auto bytes = static_cast<std::streamoff>(file.tellg());
+	if (bytes <= 0 || bytes % sizeof(uint32_t) != 0) {
+		std::cerr << "Missing or invalid SPIR-V shader: " << path << '\n';
 		return VK_NULL_HANDLE;
+	}
+	std::vector<uint32_t> code(static_cast<size_t>(bytes) / sizeof(uint32_t));
+	file.seekg(0);
+	if (!file.read(reinterpret_cast<char*>(code.data()), static_cast<std::streamsize>(bytes))) {
+		std::cerr << "Cannot read SPIR-V shader: " << path << '\n';
+		return VK_NULL_HANDLE;
+	}
+	const VkShaderModuleCreateInfo info = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+		.codeSize = static_cast<size_t>(bytes), .pCode = code.data()};
+	VkShaderModule module = VK_NULL_HANDLE;
+	if (vkCreateShaderModule(graphics::internal::context.device, &info, nullptr, &module) != VK_SUCCESS) {
+		std::cerr << "Cannot create shader module: " << path << '\n';
+		return VK_NULL_HANDLE;
+	}
 	return module;
+}
+
+bool createShadowMaps() {
+	const VkShaderModule shader = createShaderModule("shaders/shadow.vert.spv");
+	if (!shader) return false;
+	const bool initialized = shadow_maps.initialize(sizeof(Vertex), shader);
+	vkDestroyShaderModule(graphics::internal::context.device, shader, nullptr);
+	return initialized;
 }
 
 bool createGraphicsPipeline(const char* vertex_path, const char* fragment_path, uint32_t stride,
 							const VkVertexInputAttributeDescription* attributes, uint32_t attribute_count,
 							VkPrimitiveTopology topology, VkCullModeFlags cull_mode, VkPipeline& output) {
 	auto& context = graphics::internal::context;
-	VkShaderModule vertex_module = createShaderModule(readBinaryFile(vertex_path));
-	VkShaderModule fragment_module = createShaderModule(readBinaryFile(fragment_path));
+	VkShaderModule vertex_module = createShaderModule(vertex_path);
+	VkShaderModule fragment_module = createShaderModule(fragment_path);
 	if (vertex_module == VK_NULL_HANDLE || fragment_module == VK_NULL_HANDLE) {
 		std::cerr << "Failed to load compiled shaders; build the CMake shader target\n";
 		if (vertex_module) vkDestroyShaderModule(context.device, vertex_module, nullptr);
@@ -574,12 +614,13 @@ void drawTransformEditor(const char* label, RenderObject& object) {
 void drawControls() {
 	ImGui::SetNextWindowPos({16, 16}, ImGuiCond_FirstUseEver);
 	ImGui::SetNextWindowSize({355, 640}, ImGuiCond_FirstUseEver);
-	const bool expanded = ImGui::Begin("Vulkan Lab #3 - Controls");
+	const bool expanded = ImGui::Begin("Vulkan Lab #4 - Controls");
 	if (!expanded) {
 		ImGui::End();
 		return;
 	}
-	if (ImGui::CollapsingHeader("Textures", ImGuiTreeNodeFlags_DefaultOpen)) {
+	lab4::drawShadowControls(shadow_settings, scene.spots);
+	if (ImGui::CollapsingHeader("Textures")) {
 		drawTextureEditor("Octahedron A", objects[0]);
 		drawTextureEditor("Octahedron B", objects[1]);
 		drawTextureEditor("Floor", objects[2]);
@@ -687,6 +728,18 @@ void updateMarkers(size_t point_count, size_t spot_count) {
 	writeBuffer(marker_buffer, marker_vertices.data(), static_cast<size_t>(bytes));
 }
 
+Mat4 sunViewProjection(Vec3 direction) {
+	constexpr float distance = 18.0f;
+	const Vec3 eye{-distance * direction.x, -0.8f - distance * direction.y, -distance * direction.z};
+	return multiply(orthographic(shadow_settings.sun_half_extent, 1.0f, 0.1f, 40.0f),
+		lab4::lookAt(eye, direction));
+}
+
+Mat4 spotViewProjection(const lab2::SpotLight& spot) {
+	const float fov = 2.0f * std::max(spot.outer_angle, 0.25f) * lab2::radians_per_degree;
+	return multiply(perspective(fov, 1.0f, 0.05f, 80.0f), lab4::lookAt(spot.position, spot.direction));
+}
+
 void updateUniforms() {
 	const auto& extent = graphics::internal::context.swapchain_extent;
 	const float aspect = extent.height == 0 ? 1.0f :
@@ -695,20 +748,30 @@ void updateUniforms() {
 		? perspective(scene.camera.fov * lab2::radians_per_degree, aspect, 0.1f, 100.0f)
 		: orthographic(4.4f, aspect, 0.1f, 100.0f);
 	const bool lighting_enabled = !emissive_preview;
+	buffer_allocation_failed = false;
+	const auto point_count = uploadLights(point_buffer, 1, scene.points, lighting_enabled);
+	const auto spot_count = uploadLights(spot_buffer, 2, scene.spots, lighting_enabled);
+	updateMarkers(point_count, spot_count);
+
+	const Vec3 sun_direction = lab2::normalized(scene.directional_direction);
+	const int spot_index = shadow_settings.spot_enabled && shadow_settings.spot_index >= 0 &&
+		static_cast<size_t>(shadow_settings.spot_index) < spot_count ? shadow_settings.spot_index : -1;
+	shadow_active[lab4::sun_shadow_index] = shadow_settings.sun_enabled && lighting_enabled;
+	shadow_active[lab4::spot_shadow_index] = spot_index >= 0;
+	light_matrices[lab4::sun_shadow_index] = sunViewProjection(sun_direction);
+	light_matrices[lab4::spot_shadow_index] = spot_index >= 0 ? spotViewProjection(scene.spots[spot_index]) : identity();
 	const SceneUniforms scene_uniforms{
 		.view_projection = multiply(projection, lab2::viewMatrix(scene.camera)),
 		.camera_position = pack(scene.camera.position, perspective_projection ? 0.0f : 1.0f),
 		.camera_forward = pack(lab2::cameraForward(scene.camera)),
 		.ambient = pack(scene.ambient_color, lighting_enabled ? scene.ambient_intensity : 0.0f),
-		.directional_direction = pack(lab2::normalized(scene.directional_direction)),
+		.directional_direction = pack(sun_direction),
 		.directional_color = pack(scene.directional_color, lighting_enabled ? scene.directional_intensity : 0.0f),
+		.sun_view_projection = light_matrices[lab4::sun_shadow_index],
+		.spot_view_projection = light_matrices[lab4::spot_shadow_index],
+		.shadow_options = {shadow_active[lab4::sun_shadow_index] ? 1 : 0, spot_index, shadow_settings.pcf_radius, 0},
 	};
 	writeBuffer(scene_buffer, &scene_uniforms, sizeof(scene_uniforms));
-
-	buffer_allocation_failed = false;
-	const auto point_count = uploadLights(point_buffer, 1, scene.points, lighting_enabled);
-	const auto spot_count = uploadLights(spot_buffer, 2, scene.spots, lighting_enabled);
-	updateMarkers(point_count, spot_count);
 
 	for (uint32_t i = 0; i < object_count; ++i) {
 		const auto& object = objects[i];
@@ -724,12 +787,34 @@ void updateUniforms() {
 		}
 		const Mat4 rotation = objectRotation(transform, spin);
 		const Vec3 inverse_scale{1.0f / transform.scale.x, 1.0f / transform.scale.y, 1.0f / transform.scale.z};
+		model_matrices[i] = multiply(translation(position), multiply(rotation, scaling(transform.scale)));
 		const ModelUniforms uniforms{
-			.model = multiply(translation(position), multiply(rotation, scaling(transform.scale))),
+			.model = model_matrices[i],
 			.normal_matrix = multiply(rotation, scaling(inverse_scale)), // inverse transpose of R * S
 			.specular = pack(object.specular, object.shininess),
 		};
 		writeBuffer(model_buffer, &uniforms, sizeof(uniforms), model_stride * i);
+	}
+}
+
+void bindSceneMesh(VkCommandBuffer command) {
+	const VkDeviceSize vertex_offset = 0;
+	vkCmdBindVertexBuffers(command, 0, 1, &vertex_buffer.handle, &vertex_offset);
+	vkCmdBindIndexBuffer(command, index_buffer.handle, 0, VK_INDEX_TYPE_UINT16);
+}
+
+void renderShadowMaps(VkCommandBuffer command) {
+	bindSceneMesh(command);
+	for (uint32_t light = 0; light < lab4::shadow_map_count; ++light) {
+		shadow_maps.begin(command, light, shadow_settings.constant_bias, shadow_settings.slope_bias);
+		if (shadow_active[light]) {
+			for (uint32_t i = 0; i < object_count; ++i) {
+				const MeshDraw mesh = meshDraw(i);
+				const Mat4 mvp = multiply(light_matrices[light], model_matrices[i]);
+				shadow_maps.draw(command, mvp.data.data(), mesh.index_count, mesh.first_index, mesh.vertex_offset);
+			}
+		}
+		shadow_maps.end(command, light);
 	}
 }
 
@@ -738,7 +823,8 @@ void updateUniforms() {
 bool initialize() {
 	static_assert(sizeof(Vertex) == 8 * sizeof(float));
 	static_assert(sizeof(lab2::MarkerVertex) == 6 * sizeof(float));
-	static_assert(sizeof(SceneUniforms) == 144 && offsetof(SceneUniforms, ambient) == 96);
+	static_assert(sizeof(SceneUniforms) == 288 && offsetof(SceneUniforms, sun_view_projection) == 144 &&
+		offsetof(SceneUniforms, spot_view_projection) == 208 && offsetof(SceneUniforms, shadow_options) == 272);
 	static_assert(sizeof(ModelUniforms) == 144 && offsetof(ModelUniforms, specular) == 128);
 	static_assert(sizeof(SamplingConstants) == 8 && offsetof(SamplingConstants, flags) == 4);
 	static_assert(sizeof(GpuPointLight) == 32 && sizeof(GpuSpotLight) == 64 && sizeof(LightHeader) == 16);
@@ -761,7 +847,7 @@ bool initialize() {
 	resetTransforms();
 	const bool uploaded = lab3::initializeUploads() && createMeshBuffers() && createMaterials();
 	lab3::shutdownUploads();
-	if (!uploaded || !createDescriptors() || !createPipelines()) {
+	if (!uploaded || !createShadowMaps() || !createDescriptors() || !createPipelines()) {
 		shutdown();
 		return false;
 	}
@@ -778,6 +864,7 @@ void shutdown() {
 	if (descriptor_pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(context.device, descriptor_pool, nullptr);
 	if (scene_layout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(context.device, scene_layout, nullptr);
 	if (material_layout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(context.device, material_layout, nullptr);
+	shadow_maps.shutdown();
 	for (Material& material : materials) {
 		lab3::destroyTexture(material.emissive);
 		lab3::destroyTexture(material.specular);
@@ -818,6 +905,7 @@ void render(const graphics::internal::FrameData& fd) {
 		vkBeginCommandBuffer(fd.command_buffer, &begin_info) != VK_SUCCESS) {
 		std::cerr << "Failed to begin application command buffer\n"; return;
 	}
+	renderShadowMaps(fd.command_buffer);
 	const VkClearColorValue background = emissive_preview
 		? VkClearColorValue{{0.002f, 0.003f, 0.006f, 1.0f}}
 		: VkClearColorValue{{0.025f, 0.035f, 0.055f, 1.0f}};
@@ -836,11 +924,9 @@ void render(const graphics::internal::FrameData& fd) {
 	vkCmdBindPipeline(fd.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
 	vkCmdBindDescriptorSets(fd.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
 		pipeline_layout, 0, 1, &scene_set, 0, nullptr);
-	const VkDeviceSize vertex_offset = 0;
-	vkCmdBindVertexBuffers(fd.command_buffer, 0, 1, &vertex_buffer.handle, &vertex_offset);
-	vkCmdBindIndexBuffer(fd.command_buffer, index_buffer.handle, 0, VK_INDEX_TYPE_UINT16);
+	bindSceneMesh(fd.command_buffer);
 	for (uint32_t i = 0; i < object_count; ++i) {
-		const bool is_floor = i == octahedron_count;
+		const MeshDraw mesh = meshDraw(i);
 		const auto& object = objects[i];
 		const auto& material = materials[object.material];
 		const auto model_offset = static_cast<uint32_t>(model_stride * i);
@@ -849,11 +935,10 @@ void render(const graphics::internal::FrameData& fd) {
 		const SamplingConstants sampling{sampling_time, object.animate_sampling ? 1u : 0u};
 		vkCmdPushConstants(fd.command_buffer, pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT,
 			0, sizeof(sampling), &sampling);
-		vkCmdDrawIndexed(fd.command_buffer, is_floor ? floor_index_count : octahedron_index_count,
-			1, is_floor ? octahedron_index_count : 0,
-			is_floor ? static_cast<int32_t>(floor_first_vertex) : 0, 0);
+		vkCmdDrawIndexed(fd.command_buffer, mesh.index_count, 1, mesh.first_index, mesh.vertex_offset, 0);
 	}
 	if (cube_vertices != 0) {
+		const VkDeviceSize vertex_offset = 0;
 		vkCmdBindPipeline(fd.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, marker_pipeline);
 		vkCmdBindVertexBuffers(fd.command_buffer, 0, 1, &marker_buffer.handle, &vertex_offset);
 		vkCmdDraw(fd.command_buffer, cube_vertices, 1, 0, 0);

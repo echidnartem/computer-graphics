@@ -12,7 +12,13 @@ layout(set = 0, binding = 0, std140) uniform SceneUniforms {
     vec4 ambient;
     vec4 directional_direction;
     vec4 directional_color;
+    mat4 sun_view_projection;
+    mat4 spot_view_projection;
+    ivec4 shadow_options;
 } scene;
+
+layout(set = 0, binding = 3) uniform sampler2DShadow sun_shadow_map;
+layout(set = 0, binding = 4) uniform sampler2DShadow spot_shadow_map;
 
 layout(set = 1, binding = 0, std140) uniform ModelUniforms {
     mat4 model;
@@ -93,6 +99,32 @@ float coneFactor(SpotLight light, vec3 to_light) {
     return inner > outer ? smoothstep(outer, inner, cosine) : step(outer, cosine);
 }
 
+float shadowVisibility(sampler2DShadow shadow_map, mat4 light_view_projection) {
+    vec4 clip = light_view_projection * vec4(world_position, 1.0);
+    if (clip.w <= 0.0) {
+        return 1.0;
+    }
+
+    vec3 ndc = clip.xyz / clip.w;
+    if (any(greaterThan(abs(ndc.xy), vec2(1.0))) || ndc.z < 0.0 || ndc.z >= 1.0) {
+        return 1.0;
+    }
+
+    vec2 uv = ndc.xy * 0.5 + 0.5;
+    vec2 texel = 1.0 / vec2(textureSize(shadow_map, 0));
+    vec2 half_texel = texel * 0.5;
+    int radius = clamp(scene.shadow_options.z, 0, 2);
+    float visibility = 0.0;
+    for (int y = -radius; y <= radius; ++y) {
+        for (int x = -radius; x <= radius; ++x) {
+            vec2 tap = clamp(uv + vec2(x, y) * texel, half_texel, 1.0 - half_texel);
+            visibility += textureLod(shadow_map, vec3(tap, ndc.z), 0.0);
+        }
+    }
+    int width = 2 * radius + 1;
+    return visibility / float(width * width);
+}
+
 void main() {
     vec3 normal = normalizeOrZero(world_normal);
     vec3 to_view = scene.camera_position.w > 0.5
@@ -112,6 +144,9 @@ void main() {
 
     vec3 color = albedo * scene.ambient.rgb * scene.ambient.a;
     vec3 directional_radiance = scene.directional_color.rgb * scene.directional_color.a;
+    if (scene.shadow_options.x != 0) {
+        directional_radiance *= shadowVisibility(sun_shadow_map, scene.sun_view_projection);
+    }
     color += blinnPhong(normal, to_view, -normalizeOrZero(scene.directional_direction.xyz),
                        albedo, specular_color, directional_radiance);
 
@@ -131,6 +166,9 @@ void main() {
         vec3 to_light = normalizeOrZero(offset);
         float distance_squared = max(dot(offset, offset), min_distance_squared);
         float attenuation = coneFactor(light, to_light) / distance_squared;
+        if (int(i) == scene.shadow_options.y && attenuation > 0.0) {
+            attenuation *= shadowVisibility(spot_shadow_map, scene.spot_view_projection);
+        }
         vec3 radiance = light.color.rgb * (light.color.a * attenuation);
         color += blinnPhong(normal, to_view, to_light, albedo, specular_color, radiance);
     }

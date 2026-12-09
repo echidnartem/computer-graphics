@@ -8,6 +8,7 @@ add_executable(${PROJECT_NAME}
 	source/graphics_internal.cpp
 	source/application.cpp
 	source/lab3_textures.cpp
+	source/lab4_shadows.cpp
 )
 
 # These headers must trigger a rebuild even when Ninja cannot parse localized /showIncludes output.
@@ -15,10 +16,15 @@ set_property(SOURCE source/application.cpp APPEND PROPERTY OBJECT_DEPENDS
 	"${CMAKE_CURRENT_SOURCE_DIR}/source/lab2_controls.hpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/source/lab2_markers.hpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/source/lab3_textures.hpp"
+	"${CMAKE_CURRENT_SOURCE_DIR}/source/lab4_controls.hpp"
+	"${CMAKE_CURRENT_SOURCE_DIR}/source/lab4_shadows.hpp"
 )
 set_property(SOURCE source/lab3_textures.cpp APPEND PROPERTY OBJECT_DEPENDS
 	"${CMAKE_CURRENT_SOURCE_DIR}/source/lab3_textures.hpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb/stb_image.h"
+)
+set_property(SOURCE source/lab4_shadows.cpp APPEND PROPERTY OBJECT_DEPENDS
+	"${CMAKE_CURRENT_SOURCE_DIR}/source/lab4_shadows.hpp"
 )
 
 if(LINUX)
@@ -120,8 +126,7 @@ if(GLSLC_EXECUTABLE)
 	# To compile shader file, use compile_shader function with a file name
 	# of a shader inside shaders directory. See example below:
 
-	compile_shader(lab.vert)
-	compile_shader(lab.frag)
+	compile_shader(shadow.vert)
 	compile_shader(lighting.vert)
 	compile_shader(lighting.frag)
 	compile_shader(markers.vert)
